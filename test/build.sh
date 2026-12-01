@@ -13,7 +13,8 @@ fi
 
 g++ -g3 -o hidden_shdr_target hidden_shdr_target.cpp -ldl
 g++ -g3 -rdynamic -pthread -o thread_wait_target thread_wait_target.cpp
-# -O2 plus omit-frame-pointer keeps hold_at_entry in a tight 4-byte loop at the entry.
+# hold_at_entry is pinned in libomitfp.cpp so the live loop stays in the first
+# 8 bytes with or without compiler-inserted endbr64 (-fcf-protection).
 # Put the functions in a .so so replace can near-jump inside the same high mapping.
 g++ -g3 -O2 -fomit-frame-pointer -fPIC -shared -o libomitfp.so libomitfp.cpp
 g++ -g3 -O2 -fomit-frame-pointer -L"$PWD" -Wl,-rpath,'$ORIGIN' -o omitfp_target omitfp_target.cpp -lomitfp
