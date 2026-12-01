@@ -97,16 +97,16 @@ Ptrace poke can write RX pages, so the vdso / `.text` stub can be installed. Sho
 
 ```mermaid
 flowchart LR
-  M["/proc/pid/maps<br/>load base"] --> E[ELF]
-  E --> S[.dynsym / .dynstr]
+  M["/proc/pid/maps<br/>load base"] --> E[PT_PHDR / PT_DYNAMIC]
+  E --> S[DT_SYMTAB / DT_STRTAB]
   S --> T{Defined here?}
-  T -->|yes, in .text| A[base + st_value]
-  T -->|imported| G[.rela.plt / .rela.dyn<br/>GOT slot]
+  T -->|yes| A[bias + st_value]
+  T -->|imported| G[DT_JMPREL / DT_RELA<br/>GOT slot]
 ```
 
-- A basename such as `libtest.so` is parsed from **target memory**. If section headers are not mapped, that fails with I/O error.
-- A **filesystem path** parses the file, then adds the load base from maps. Use this for large libraries such as `libstdc++`.
-- libc may appear as `libc-2.17.so` or `libc.so.6`. Injection tries `__libc_dlopen_mode` first, then public `dlopen` (the private symbol is gone in glibc 2.34+).
+- A basename such as `libtest.so` is parsed from **target memory** via `PT_DYNAMIC` (`DT_SYMTAB`, `DT_STRTAB`, `DT_GNU_HASH`/`DT_HASH`, and relocs when the symbol is imported). This works even when ELF section headers are not mapped. `./hookso maps <pid>` prints `/proc/<pid>/maps` without attaching, which helps pick a soname or path.
+- A **filesystem path** parses the file, then adds the load base from maps. Use this when you want to name a specific on-disk library such as `libstdc++`. Defined symbols do not require `.plt` / relocation sections.
+- libc may appear as `libc-2.17.so` or `libc.so.6`. Injection tries `__libc_dlopen_mode` first, then public `dlopen` (the private symbol is gone in glibc 2.34+). A failed `dlopen` also prints the target's `dlerror` string, or says explicitly when that string is empty.
 
 Internal vs imported symbols later pick different patch strategies.
 
@@ -185,6 +185,8 @@ PID=$!
 Full command list and walkthrough: **[Usage](./README_USAGE.md)**.
 
 ```bash
+./hookso help
+./hookso maps     <pid>
 ./hookso syscall  <pid> <nr> i=1 s="str"
 ./hookso call     <pid> so func i=1
 ./hookso dlopen   <pid> ./new.so
@@ -211,7 +213,7 @@ process is attached. `HOOKSO`/`TEST_DIR` can override legacy-suite build paths.
 - x86-64 only; syscall / call / dlcall take at most 6 integer or string arguments
 - `replace` requires matching signatures or the target will crash
 - Single-thread targets only, including throughout the session; multithreaded targets are rejected
-- If a `.so` is not fully mapped, pass a **file path** instead of the soname
+- Soname lookup uses `PT_DYNAMIC` and does not need mapped section headers; a **file path** is still accepted
 
 ## Who is using it
 

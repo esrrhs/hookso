@@ -10,3 +10,10 @@ g++ -g3 -shared -o libtestnew.so libtestnew.cpp -fPIC
 if ! g++ -g3 -no-pie -fno-pie -rdynamic -L"$PWD" -Wl,-rpath,'$ORIGIN' -o test test.cpp -ltest -ldl; then
     g++ -g3 -rdynamic -L"$PWD" -Wl,-rpath,'$ORIGIN' -o test test.cpp -ltest -ldl
 fi
+
+g++ -g3 -o hidden_shdr_target hidden_shdr_target.cpp -ldl
+g++ -g3 -rdynamic -pthread -o thread_wait_target thread_wait_target.cpp
+# -O2 plus omit-frame-pointer keeps hold_at_entry in a tight 4-byte loop at the entry.
+# Put the functions in a .so so replace can near-jump inside the same high mapping.
+g++ -g3 -O2 -fomit-frame-pointer -fPIC -shared -o libomitfp.so libomitfp.cpp
+g++ -g3 -O2 -fomit-frame-pointer -L"$PWD" -Wl,-rpath,'$ORIGIN' -o omitfp_target omitfp_target.cpp -lomitfp

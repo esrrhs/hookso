@@ -9,7 +9,14 @@ on:
 jobs:
   build:
 
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-22.04 covers an older glibc than ubuntu-latest (24.04+)
+        # without adding a musl job, which would need extra packages and
+        # different libc symbol names and is more likely to flake.
+        os: [ubuntu-latest, ubuntu-22.04]
 
     steps:
     - uses: actions/checkout@v4

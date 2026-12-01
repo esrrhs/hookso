@@ -1,0 +1,8 @@
+/hookso
+/test/test
+/test/libtest.so
+/test/libtestnew.so
+/test/hidden_shdr_target
+/test/thread_wait_target
+/test/omitfp_target
+/test/libomitfp.so

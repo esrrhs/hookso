@@ -332,6 +332,180 @@ private:
     int m_n;
 };
 
+
+static uint64_t elf_load_bias(uint64_t maps_base, const Elf64_Phdr *phdrs, int phnum) {
+    uint64_t min_vaddr = UINT64_MAX;
+    for (int i = 0; i < phnum; ++i) {
+        if (phdrs[i].p_type == PT_LOAD && phdrs[i].p_vaddr < min_vaddr) {
+            min_vaddr = phdrs[i].p_vaddr;
+        }
+    }
+    if (min_vaddr == UINT64_MAX) {
+        return maps_base;
+    }
+    return maps_base - min_vaddr;
+}
+
+// DT_* pointer tags in a loaded image are usually already relocated.
+// Unrelocated vaddrs are below the maps base for typical ET_DYN objects.
+static uint64_t dyn_tag_ptr(uint64_t d_ptr, uint64_t bias, uint64_t maps_base) {
+    if (d_ptr >= maps_base) {
+        return d_ptr;
+    }
+    return bias + d_ptr;
+}
+
+static int gnu_hash_symbol_count(int pid, uint64_t addr, int &nsym) {
+    uint32_t hdr[4];
+    int ret = remote_process_read(pid, (void *) addr, hdr, sizeof(hdr));
+    if (ret != 0) {
+        return -1;
+    }
+    uint32_t nbuckets = hdr[0];
+    uint32_t symoffset = hdr[1];
+    uint32_t bloom_size = hdr[2];
+    if (nbuckets > 0x1000000u || bloom_size > 0x1000000u) {
+        ERR("invalid DT_GNU_HASH");
+        return -1;
+    }
+    if (nbuckets == 0) {
+        nsym = (int) symoffset;
+        return 0;
+    }
+    uint64_t buckets_addr = addr + sizeof(hdr) + (uint64_t) bloom_size * 8;
+    std::vector<uint32_t> buckets(nbuckets);
+    ret = remote_process_read(pid, (void *) buckets_addr, buckets.data(), buckets.size() * sizeof(uint32_t));
+    if (ret != 0) {
+        return -1;
+    }
+    uint32_t max_idx = 0;
+    bool any = false;
+    for (uint32_t i = 0; i < nbuckets; ++i) {
+        if (buckets[i] != 0 && (!any || buckets[i] > max_idx)) {
+            max_idx = buckets[i];
+            any = true;
+        }
+    }
+    if (!any) {
+        nsym = (int) symoffset;
+        return 0;
+    }
+    if (max_idx < symoffset) {
+        ERR("invalid DT_GNU_HASH chain index");
+        return -1;
+    }
+    uint64_t chains_addr = buckets_addr + (uint64_t) nbuckets * 4;
+    uint32_t idx = max_idx;
+    const uint32_t hard_cap = symoffset + 10000000u;
+    for (;;) {
+        if (idx < symoffset || idx > hard_cap) {
+            ERR("invalid DT_GNU_HASH chain");
+            return -1;
+        }
+        uint32_t chain = 0;
+        uint64_t entry_addr = chains_addr + (uint64_t) (idx - symoffset) * 4;
+        ret = remote_process_read(pid, (void *) entry_addr, &chain, sizeof(chain));
+        if (ret != 0) {
+            return -1;
+        }
+        if (chain & 1) {
+            if (idx + 1u > 10000000u) {
+                ERR("invalid DT_GNU_HASH symbol count");
+                return -1;
+            }
+            nsym = (int) idx + 1;
+            return 0;
+        }
+        idx++;
+    }
+}
+
+static int sysv_hash_symbol_count(int pid, uint64_t addr, int &nsym) {
+    uint32_t hdr[2];
+    int ret = remote_process_read(pid, (void *) addr, hdr, sizeof(hdr));
+    if (ret != 0) {
+        return -1;
+    }
+    uint32_t nchain = hdr[1];
+    if (nchain == 0 || nchain > 10000000u) {
+        ERR("invalid DT_HASH");
+        return -1;
+    }
+    nsym = (int) nchain;
+    return 0;
+}
+
+static int remote_read_cstring(int pid, uint64_t addr, std::string &out, size_t max_len = 1024) {
+    out.clear();
+    if (addr == 0) {
+        return -1;
+    }
+    while (out.size() < max_len) {
+        char ch = 0;
+        int ret = remote_process_read(pid, (void *) (addr + out.size()), &ch, 1, true);
+        if (ret != 0) {
+            return out.empty() ? -1 : 0;
+        }
+        if (ch == 0) {
+            return 0;
+        }
+        out.push_back(ch);
+    }
+    return 0;
+}
+
+static int collect_reloc_slots(int pid, uint64_t addr, uint64_t size, uint64_t ent,
+                               int symfuncindex, bool plt_style, uint64_t bias,
+                               const std::string &funcname, const std::string &soname,
+                               void *&funcaddr, std::vector<void *> &funcaddr_plt) {
+    if (addr == 0 || size == 0) {
+        return 0;
+    }
+    if (ent != sizeof(Elf64_Rela) || (size % sizeof(Elf64_Rela)) != 0) {
+        ERR("unsupported relocation entry size %lu %s", ent, soname.c_str());
+        return -1;
+    }
+    size_t n = (size_t) (size / sizeof(Elf64_Rela));
+    if (n > 10000000) {
+        ERR("relocation table too large %s", soname.c_str());
+        return -1;
+    }
+    std::vector<Elf64_Rela> rela(n);
+    int ret = remote_process_read(pid, (void *) addr, rela.data(), n * sizeof(Elf64_Rela));
+    if (ret != 0) {
+        return -1;
+    }
+    for (size_t j = 0; j < n; ++j) {
+        Elf64_Rela &r = rela[j];
+        if ((int) ELF64_R_SYM(r.r_info) != symfuncindex) {
+            continue;
+        }
+        if (!plt_style) {
+            unsigned typ = ELF64_R_TYPE(r.r_info);
+            if (typ != R_X86_64_64 && typ != R_X86_64_GLOB_DAT) {
+                continue;
+            }
+        }
+        void *func = 0;
+        uint64_t slot = bias + r.r_offset;
+        ret = remote_process_read(pid, (void *) slot, &func, sizeof(func));
+        if (ret != 0) {
+            return -1;
+        }
+        if (funcaddr == 0) {
+            funcaddr = func;
+        } else if (funcaddr != func) {
+            ERR("diff func addr %s in .rela.plt .rela.dyn %s", funcname.c_str(), soname.c_str());
+            return -1;
+        }
+        funcaddr_plt.push_back((void *) slot);
+        if (plt_style) {
+            break;
+        }
+    }
+    return 0;
+}
+
 int find_so_func_addr_by_mem(int pid, const std::string &soname,
                              const std::string &funcname,
                              std::vector<void *> &funcaddr_plt, void *&funcaddr) {
@@ -418,105 +592,153 @@ int find_so_func_addr_by_mem(int pid, const std::string &soname,
     }
 
     LOG("read head ok %lu", sobeginvalue);
-    LOG("section offset %lu", targetso.e_shoff);
-    LOG("section num %d", targetso.e_shnum);
-    LOG("section size %d", targetso.e_shentsize);
-    LOG("section header string table index %d", targetso.e_shstrndx);
+    LOG("program header offset %lu", targetso.e_phoff);
+    LOG("program header num %d", targetso.e_phnum);
+    LOG("program header size %d", targetso.e_phentsize);
 
-    arrayholder<Elf64_Shdr> setions(targetso.e_shnum);
-    ret = remote_process_read(pid, (void *) (sobeginvalue + targetso.e_shoff), &setions, setions.size());
+    if (targetso.e_phentsize != sizeof(Elf64_Phdr) || targetso.e_phnum == 0 ||
+        targetso.e_phnum == PN_XNUM) {
+        ERR("invalid program headers /proc/%d/maps %s", pid, soname.c_str());
+        return -1;
+    }
+
+    arrayholder<Elf64_Phdr> phdrs(targetso.e_phnum);
+    int ret2 = remote_process_read(pid, (void *) (sobeginvalue + targetso.e_phoff), &phdrs, phdrs.size());
+    if (ret2 != 0) {
+        return -1;
+    }
+    ret = ret2;
+
+    uint64_t bias = elf_load_bias(sobeginvalue, &phdrs[0], targetso.e_phnum);
+    const Elf64_Phdr *dynph = 0;
+    for (int i = 0; i < targetso.e_phnum; ++i) {
+        if (phdrs[i].p_type == PT_DYNAMIC) {
+            dynph = &phdrs[i];
+            break;
+        }
+    }
+    if (!dynph || dynph->p_memsz < sizeof(Elf64_Dyn)) {
+        ERR("not find PT_DYNAMIC %s", soname.c_str());
+        return -1;
+    }
+
+    size_t ndyn = dynph->p_memsz / sizeof(Elf64_Dyn);
+    if (ndyn == 0 || ndyn > 100000) {
+        ERR("invalid PT_DYNAMIC size %s", soname.c_str());
+        return -1;
+    }
+
+    arrayholder<Elf64_Dyn> dyns((int) ndyn);
+    // p_vaddr is an unrelocated vaddr; always apply the load bias.
+    uint64_t dynaddr = bias + dynph->p_vaddr;
+    ret = remote_process_read(pid, (void *) dynaddr, &dyns, dyns.size());
     if (ret != 0) {
         return -1;
     }
 
-    Elf64_Shdr &shsection = setions[targetso.e_shstrndx];
-    LOG("section header string table offset %ld", shsection.sh_offset);
-    LOG("section header string table size %ld", shsection.sh_size);
+    uint64_t dt_symtab = 0, dt_strtab = 0, dt_strsz = 0, dt_syment = sizeof(Elf64_Sym);
+    uint64_t dt_jmprel = 0, dt_pltrelsz = 0, dt_pltrel = DT_RELA;
+    uint64_t dt_rela = 0, dt_relasz = 0, dt_relaent = sizeof(Elf64_Rela);
+    uint64_t dt_hash = 0, dt_gnu_hash = 0;
 
-    arrayholder<char> shsectionname(shsection.sh_size);
-    ret = remote_process_read(pid, (void *) (sobeginvalue + shsection.sh_offset), &shsectionname, shsectionname.size());
+    for (size_t i = 0; i < ndyn; ++i) {
+        Elf64_Dyn &d = dyns[(int) i];
+        if (d.d_tag == DT_NULL) {
+            break;
+        } else if (d.d_tag == DT_SYMTAB) {
+            dt_symtab = d.d_un.d_ptr;
+        } else if (d.d_tag == DT_STRTAB) {
+            dt_strtab = d.d_un.d_ptr;
+        } else if (d.d_tag == DT_STRSZ) {
+            dt_strsz = d.d_un.d_val;
+        } else if (d.d_tag == DT_SYMENT) {
+            dt_syment = d.d_un.d_val;
+        } else if (d.d_tag == DT_JMPREL) {
+            dt_jmprel = d.d_un.d_ptr;
+        } else if (d.d_tag == DT_PLTRELSZ) {
+            dt_pltrelsz = d.d_un.d_val;
+        } else if (d.d_tag == DT_PLTREL) {
+            dt_pltrel = d.d_un.d_val;
+        } else if (d.d_tag == DT_RELA) {
+            dt_rela = d.d_un.d_ptr;
+        } else if (d.d_tag == DT_RELASZ) {
+            dt_relasz = d.d_un.d_val;
+        } else if (d.d_tag == DT_RELAENT) {
+            dt_relaent = d.d_un.d_val;
+        } else if (d.d_tag == DT_HASH) {
+            dt_hash = d.d_un.d_ptr;
+        } else if (d.d_tag == DT_GNU_HASH) {
+            dt_gnu_hash = d.d_un.d_ptr;
+        }
+    }
+
+    if (dt_symtab == 0 || dt_strtab == 0) {
+        ERR("not find DT_SYMTAB/DT_STRTAB %s", soname.c_str());
+        return -1;
+    }
+    if (dt_syment != sizeof(Elf64_Sym)) {
+        ERR("unsupported DT_SYMENT %lu %s", dt_syment, soname.c_str());
+        return -1;
+    }
+
+    dt_symtab = dyn_tag_ptr(dt_symtab, bias, sobeginvalue);
+    dt_strtab = dyn_tag_ptr(dt_strtab, bias, sobeginvalue);
+    if (dt_jmprel != 0) {
+        dt_jmprel = dyn_tag_ptr(dt_jmprel, bias, sobeginvalue);
+    }
+    if (dt_rela != 0) {
+        dt_rela = dyn_tag_ptr(dt_rela, bias, sobeginvalue);
+    }
+    if (dt_hash != 0) {
+        dt_hash = dyn_tag_ptr(dt_hash, bias, sobeginvalue);
+    }
+    if (dt_gnu_hash != 0) {
+        dt_gnu_hash = dyn_tag_ptr(dt_gnu_hash, bias, sobeginvalue);
+    }
+
+    int nsym = 0;
+    if (dt_gnu_hash != 0) {
+        ret = gnu_hash_symbol_count(pid, dt_gnu_hash, nsym);
+        if (ret != 0) {
+            return -1;
+        }
+    } else if (dt_hash != 0) {
+        ret = sysv_hash_symbol_count(pid, dt_hash, nsym);
+        if (ret != 0) {
+            return -1;
+        }
+    } else {
+        ERR("not find DT_GNU_HASH/DT_HASH %s", soname.c_str());
+        return -1;
+    }
+    if (nsym <= 0 || nsym > 10000000) {
+        ERR("invalid symbol count %d %s", nsym, soname.c_str());
+        return -1;
+    }
+    if (dt_strsz == 0 || dt_strsz > 64 * 1024 * 1024) {
+        ERR("invalid DT_STRSZ %s", soname.c_str());
+        return -1;
+    }
+
+    arrayholder<Elf64_Sym> sym(nsym);
+    ret = remote_process_read(pid, (void *) dt_symtab, &sym, sym.size());
     if (ret != 0) {
         return -1;
     }
 
-    int pltindex = -1;
-    int dynsymindex = -1;
-    int dynstrindex = -1;
-    int relapltindex = -1;
-    int reladynindex = -1;
-    for (int i = 0; i < targetso.e_shnum; ++i) {
-        Elf64_Shdr &s = setions[i];
-        std::string name = &shsectionname[s.sh_name];
-        if (name == ".plt") {
-            pltindex = i;
-        }
-        if (name == ".dynsym") {
-            dynsymindex = i;
-        }
-        if (name == ".dynstr") {
-            dynstrindex = i;
-        }
-        if (name == ".rela.plt") {
-            relapltindex = i;
-        }
-        if (name == ".rela.dyn") {
-            reladynindex = i;
-        }
-    }
-
-    if (pltindex < 0) {
-        ERR("not find .plt %s", soname.c_str());
-        return -1;
-    }
-    if (dynsymindex < 0) {
-        ERR("not find .dynsym %s", soname.c_str());
-        return -1;
-    }
-    if (dynstrindex < 0) {
-        ERR("not find .dynstr %s", soname.c_str());
-        return -1;
-    }
-    if (relapltindex < 0) {
-        ERR("not find .rel.plt %s", soname.c_str());
-        return -1;
-    }
-    if (reladynindex < 0) {
-        ERR("not find .rela.dyn %s", soname.c_str());
-        return -1;
-    }
-
-    Elf64_Shdr &pltsection = setions[pltindex];
-    (void) pltsection;
-    LOG("plt index %d", pltindex);
-    LOG("plt section offset %ld", pltsection.sh_offset);
-    LOG("plt section size %ld", pltsection.sh_size);
-
-    Elf64_Shdr &dynsymsection = setions[dynsymindex];
-    LOG("dynsym index %d", dynsymindex);
-    LOG("dynsym section offset %ld", dynsymsection.sh_offset);
-    LOG("dynsym section size %ld", dynsymsection.sh_size / sizeof(Elf64_Sym));
-
-    arrayholder<Elf64_Sym> sym(dynsymsection.sh_size / sizeof(Elf64_Sym));
-    ret = remote_process_read(pid, (void *) (sobeginvalue + dynsymsection.sh_offset), &sym, sym.size());
-    if (ret != 0) {
-        return -1;
-    }
-
-    Elf64_Shdr &dynstrsection = setions[dynstrindex];
-    LOG("dynstr index %d", dynstrindex);
-    LOG("dynstr section offset %ld", dynstrsection.sh_offset);
-    LOG("dynstr section size %ld", dynstrsection.sh_size);
-
-    arrayholder<char> dynstr(dynstrsection.sh_size);
-    ret = remote_process_read(pid, (void *) (sobeginvalue + dynstrsection.sh_offset), &dynstr, dynstr.size());
+    arrayholder<char> dynstr((int) dt_strsz);
+    ret = remote_process_read(pid, (void *) dt_strtab, &dynstr, dynstr.size());
     if (ret != 0) {
         return -1;
     }
 
     int symfuncindex = -1;
-    for (int j = 0; j < (int) (dynsymsection.sh_size / sizeof(Elf64_Sym)); ++j) {
+    for (int j = 0; j < nsym; ++j) {
         Elf64_Sym &s = sym[j];
-        std::string name = &dynstr[s.st_name];
+        if (s.st_name >= dt_strsz) {
+            continue;
+        }
+        std::string name = &dynstr[(int) s.st_name];
         if (name == funcname && (ELF64_ST_TYPE(s.st_info) == STT_FUNC || ELF64_ST_TYPE(s.st_info) == STT_NOTYPE)) {
             symfuncindex = j;
             break;
@@ -529,107 +751,47 @@ int find_so_func_addr_by_mem(int pid, const std::string &soname,
     }
 
     Elf64_Sym &targetsym = sym[symfuncindex];
-    if (targetsym.st_shndx != SHN_UNDEF && targetsym.st_value != 0 && targetsym.st_size != 0) {
-        Elf64_Shdr &s = setions[targetsym.st_shndx];
-        std::string name = &shsectionname[s.sh_name];
-        if (name == ".text") {
-            void *func = (void *) runtime_sym_addr(sobeginvalue, targetso, targetsym.st_value);
-            LOG("target text func addr %p", func);
-            funcaddr_plt.clear();
-            funcaddr = func;
-            return 0;
-        }
+    if (targetsym.st_shndx != SHN_UNDEF && targetsym.st_shndx != SHN_COMMON && targetsym.st_value != 0) {
+        void *func = (void *) (targetso.e_type == ET_EXEC ? targetsym.st_value : (bias + targetsym.st_value));
+        LOG("target text func addr %p", func);
+        funcaddr_plt.clear();
+        funcaddr = func;
+        return 0;
     }
 
-    Elf64_Shdr &relapltsection = setions[relapltindex];
-    LOG("relaplt index %d", relapltindex);
-    LOG("relaplt section offset %ld", relapltsection.sh_offset);
-    LOG("relaplt section size %ld", relapltsection.sh_size / sizeof(Elf64_Rela));
-
-    arrayholder<Elf64_Rela> rela(relapltsection.sh_size / sizeof(Elf64_Rela));
-    ret = remote_process_read(pid, (void *) (sobeginvalue + relapltsection.sh_offset), &rela, rela.size());
-    if (ret != 0) {
+    if (dt_jmprel != 0 && dt_pltrel != DT_RELA) {
+        ERR("unsupported DT_PLTREL %lu %s", dt_pltrel, soname.c_str());
         return -1;
     }
-
-    int relafuncindex = -1;
-    for (int j = 0; j < (int) (relapltsection.sh_size / sizeof(Elf64_Rela)); ++j) {
-        Elf64_Rela &r = rela[j];
-        if ((int) ELF64_R_SYM(r.r_info) == symfuncindex) {
-            relafuncindex = j;
-            break;
-        }
-    }
-
-    Elf64_Shdr &reladynsection = setions[reladynindex];
-    LOG("reladyn index %d", reladynindex);
-    LOG("reladyn section offset %ld", reladynsection.sh_offset);
-    LOG("reladyn section size %ld", reladynsection.sh_size / sizeof(Elf64_Rela));
-
-    arrayholder<Elf64_Rela> reladyn(reladynsection.sh_size / sizeof(Elf64_Rela));
-    ret = remote_process_read(pid, (void *) (sobeginvalue + reladynsection.sh_offset), &reladyn, reladyn.size());
-    if (ret != 0) {
-        return -1;
-    }
-
-    std::vector<int> reladynfuncindexs;
-    for (int j = 0; j < (int) (reladynsection.sh_size / sizeof(Elf64_Rela)); ++j) {
-        Elf64_Rela &r = reladyn[j];
-        if ((int) ELF64_R_SYM(r.r_info) == symfuncindex &&
-            (ELF64_R_TYPE(r.r_info) == R_X86_64_64 || ELF64_R_TYPE(r.r_info) == R_X86_64_GLOB_DAT)) {
-            reladynfuncindexs.push_back(j);
-        }
-    }
-
-    if (relafuncindex < 0 && reladynfuncindexs.size() <= 0) {
+    if (dt_jmprel == 0 && dt_rela == 0) {
         ERR("not find %s in .rela.plt or .rela.dyn %s", funcname.c_str(), soname.c_str());
         return -1;
     }
 
-    if (relafuncindex >= 0) {
-        Elf64_Rela &relafunc = rela[relafuncindex];
-        LOG("target rela index %d", relafuncindex);
-        LOG("target rela addr %ld", relafunc.r_offset);
-
-        void *func;
-        ret = remote_process_read(pid, (void *) (sobeginvalue + relafunc.r_offset), &func, sizeof(func));
+    funcaddr = 0;
+    funcaddr_plt.clear();
+    if (dt_jmprel != 0 && dt_pltrelsz != 0) {
+        ret = collect_reloc_slots(pid, dt_jmprel, dt_pltrelsz, sizeof(Elf64_Rela),
+                                  symfuncindex, true, bias, funcname, soname, funcaddr, funcaddr_plt);
         if (ret != 0) {
             return -1;
         }
-
-        LOG("target got.plt func old addr %p", func);
-
-        funcaddr_plt.push_back((void *) (sobeginvalue + relafunc.r_offset));
-        funcaddr = func;
     }
-
-    if (reladynfuncindexs.size() > 0) {
-        for (int i = 0; i < (int) reladynfuncindexs.size(); ++i) {
-            Elf64_Rela &relafunc = reladyn[reladynfuncindexs[i]];
-            LOG("target rela index %d", relafuncindex);
-            LOG("target rela addr %ld", relafunc.r_offset);
-
-            void *func;
-            ret = remote_process_read(pid, (void *) (sobeginvalue + relafunc.r_offset), &func, sizeof(func));
-            if (ret != 0) {
-                return -1;
-            }
-
-            if (funcaddr == 0) {
-                funcaddr = func;
-            } else {
-                if (funcaddr != func) {
-                    ERR("diff func addr %s in .rela.plt .rela.dyn %s", funcname.c_str(), soname.c_str());
-                    return -1;
-                }
-            }
-
-            funcaddr_plt.push_back((void *) (sobeginvalue + relafunc.r_offset));
+    if (dt_rela != 0 && dt_relasz != 0) {
+        ret = collect_reloc_slots(pid, dt_rela, dt_relasz, dt_relaent,
+                                  symfuncindex, false, bias, funcname, soname, funcaddr, funcaddr_plt);
+        if (ret != 0) {
+            return -1;
         }
+    }
+    if (funcaddr == 0 && funcaddr_plt.empty()) {
+        ERR("not find %s in .rela.plt or .rela.dyn %s", funcname.c_str(), soname.c_str());
+        return -1;
     }
 
     return 0;
 }
+
 
 int find_so_func_addr_by_file(int pid, const std::string &targetsopath,
                               const std::string &funcname,
@@ -787,11 +949,6 @@ int find_so_func_addr_by_file(int pid, const std::string &targetsopath,
         }
     }
 
-    if (pltindex < 0) {
-        munmap(sofileaddr, sofilelen);
-        ERR("not find .plt %s", soname.c_str());
-        return -1;
-    }
     if (dynsymindex < 0) {
         munmap(sofileaddr, sofilelen);
         ERR("not find .dynsym %s", soname.c_str());
@@ -802,22 +959,14 @@ int find_so_func_addr_by_file(int pid, const std::string &targetsopath,
         ERR("not find .dynstr %s", soname.c_str());
         return -1;
     }
-    if (relapltindex < 0) {
-        munmap(sofileaddr, sofilelen);
-        ERR("not find .rel.plt %s", soname.c_str());
-        return -1;
-    }
-    if (reladynindex < 0) {
-        munmap(sofileaddr, sofilelen);
-        ERR("not find .rela.dyn %s", soname.c_str());
-        return -1;
-    }
 
-    Elf64_Shdr &pltsection = setions[pltindex];
-    (void) pltsection;
-    LOG("plt index %d", pltindex);
-    LOG("plt section offset %ld", pltsection.sh_offset);
-    LOG("plt section size %ld", pltsection.sh_size);
+    if (pltindex >= 0) {
+        Elf64_Shdr &pltsection = setions[pltindex];
+        (void) pltsection;
+        LOG("plt index %d", pltindex);
+        LOG("plt section offset %ld", pltsection.sh_offset);
+        LOG("plt section size %ld", pltsection.sh_size);
+    }
 
     Elf64_Shdr &dynsymsection = setions[dynsymindex];
     LOG("dynsym index %d", dynsymindex);
@@ -852,50 +1001,61 @@ int find_so_func_addr_by_file(int pid, const std::string &targetsopath,
     }
 
     Elf64_Sym &targetsym = sym[symfuncindex];
-    if (targetsym.st_shndx != SHN_UNDEF && targetsym.st_value != 0 && targetsym.st_size != 0) {
-        Elf64_Shdr &s = setions[targetsym.st_shndx];
-        std::string name = &shsectionname[s.sh_name];
-        if (name == ".text") {
-            munmap(sofileaddr, sofilelen);
-            void *func = (void *) runtime_sym_addr(sobeginvalue, targetso, targetsym.st_value);
-            LOG("target text func addr %p", func);
-            funcaddr_plt.clear();
-            funcaddr = func;
-            return 0;
-        }
+    // Defined symbols are resolved from st_value; reloc sections are optional.
+    if (targetsym.st_shndx != SHN_UNDEF && targetsym.st_shndx != SHN_COMMON && targetsym.st_value != 0) {
+        munmap(sofileaddr, sofilelen);
+        void *func = (void *) runtime_sym_addr(sobeginvalue, targetso, targetsym.st_value);
+        LOG("target text func addr %p", func);
+        funcaddr_plt.clear();
+        funcaddr = func;
+        return 0;
     }
 
-    Elf64_Shdr &relapltsection = setions[relapltindex];
-    LOG("relaplt index %d", relapltindex);
-    LOG("relaplt section offset %ld", relapltsection.sh_offset);
-    LOG("relaplt section size %ld", relapltsection.sh_size / sizeof(Elf64_Rela));
-
-    arrayholder<Elf64_Rela> rela(relapltsection.sh_size / sizeof(Elf64_Rela));
-    memcpy(&rela, sofileaddr + relapltsection.sh_offset, rela.size());
+    if (relapltindex < 0 && reladynindex < 0) {
+        munmap(sofileaddr, sofilelen);
+        ERR("not find %s in .rela.plt or .rela.dyn %s", funcname.c_str(), soname.c_str());
+        return -1;
+    }
 
     int relafuncindex = -1;
-    for (int j = 0; j < (int) (relapltsection.sh_size / sizeof(Elf64_Rela)); ++j) {
-        Elf64_Rela &r = rela[j];
-        if ((int) ELF64_R_SYM(r.r_info) == symfuncindex) {
-            relafuncindex = j;
-            break;
+    std::vector<Elf64_Rela> rela;
+    if (relapltindex >= 0) {
+        Elf64_Shdr &relapltsection = setions[relapltindex];
+        LOG("relaplt index %d", relapltindex);
+        LOG("relaplt section offset %ld", relapltsection.sh_offset);
+        LOG("relaplt section size %ld", relapltsection.sh_size / sizeof(Elf64_Rela));
+        size_t nrela = (size_t) (relapltsection.sh_size / sizeof(Elf64_Rela));
+        rela.resize(nrela);
+        if (nrela != 0) {
+            memcpy(rela.data(), sofileaddr + relapltsection.sh_offset, nrela * sizeof(Elf64_Rela));
+        }
+        for (int j = 0; j < (int) nrela; ++j) {
+            Elf64_Rela &r = rela[j];
+            if ((int) ELF64_R_SYM(r.r_info) == symfuncindex) {
+                relafuncindex = j;
+                break;
+            }
         }
     }
 
-    Elf64_Shdr &reladynsection = setions[reladynindex];
-    LOG("reladyn index %d", reladynindex);
-    LOG("reladyn section offset %ld", reladynsection.sh_offset);
-    LOG("reladyn section size %ld", reladynsection.sh_size / sizeof(Elf64_Rela));
-
-    arrayholder<Elf64_Rela> reladyn(reladynsection.sh_size / sizeof(Elf64_Rela));
-    memcpy(&reladyn, sofileaddr + reladynsection.sh_offset, reladyn.size());
-
+    std::vector<Elf64_Rela> reladyn;
     std::vector<int> reladynfuncindexs;
-    for (int j = 0; j < (int) (reladynsection.sh_size / sizeof(Elf64_Rela)); ++j) {
-        Elf64_Rela &r = reladyn[j];
-        if ((int) ELF64_R_SYM(r.r_info) == symfuncindex &&
-            (ELF64_R_TYPE(r.r_info) == R_X86_64_64 || ELF64_R_TYPE(r.r_info) == R_X86_64_GLOB_DAT)) {
-            reladynfuncindexs.push_back(j);
+    if (reladynindex >= 0) {
+        Elf64_Shdr &reladynsection = setions[reladynindex];
+        LOG("reladyn index %d", reladynindex);
+        LOG("reladyn section offset %ld", reladynsection.sh_offset);
+        LOG("reladyn section size %ld", reladynsection.sh_size / sizeof(Elf64_Rela));
+        size_t nreladyn = (size_t) (reladynsection.sh_size / sizeof(Elf64_Rela));
+        reladyn.resize(nreladyn);
+        if (nreladyn != 0) {
+            memcpy(reladyn.data(), sofileaddr + reladynsection.sh_offset, nreladyn * sizeof(Elf64_Rela));
+        }
+        for (int j = 0; j < (int) nreladyn; ++j) {
+            Elf64_Rela &r = reladyn[j];
+            if ((int) ELF64_R_SYM(r.r_info) == symfuncindex &&
+                (ELF64_R_TYPE(r.r_info) == R_X86_64_64 || ELF64_R_TYPE(r.r_info) == R_X86_64_GLOB_DAT)) {
+                reladynfuncindexs.push_back(j);
+            }
         }
     }
 
@@ -1234,14 +1394,28 @@ const int syscall_sys_munmap = 11;
 
 // ptrace is per-thread. Do not freeze lock owners and then dlopen: currently
 // require a target that is and remains single-threaded throughout injection.
-static bool target_single_thread(int pid) {
-    char path[64]; snprintf(path, sizeof(path), "/proc/%d/task", pid);
+static int target_thread_count(int pid) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/task", pid);
     DIR *d = opendir(path);
-    if (!d) return false;
+    if (!d) {
+        return -1;
+    }
     int n = 0;
-    while (dirent *e = readdir(d)) if (isdigit(e->d_name[0])) ++n;
+    while (dirent *e = readdir(d)) {
+        if (isdigit((unsigned char) e->d_name[0])) {
+            ++n;
+        }
+    }
     closedir(d);
-    if (n != 1) ERR("unsupported multithreaded target (%d threads); use a cooperative safe point", n);
+    return n;
+}
+
+static bool target_single_thread(int pid) {
+    int n = target_thread_count(pid);
+    if (n != 1) {
+        ERR("unsupported multithreaded target (%d threads); use a cooperative safe point", n);
+    }
     return n == 1;
 }
 static volatile sig_atomic_t gcancel = 0;
@@ -1271,10 +1445,17 @@ static int wait_stop(int pid, int &status, double deadline) {
             return gstopped && !interrupted ? 0 : -1;
         }
         if (r < 0 && errno != EINTR) { ERR("waitpid failed: %s", strerror(errno)); return -1; }
-        if (!interrupted && (monotime() >= deadline || gcancel)) {
-            ERR("%s waiting for target", gcancel ? "cancelled" : "timeout");
-            if (ptrace(PTRACE_INTERRUPT, pid, 0, 0) < 0) return -1;
-            interrupted = true; recovery_deadline = monotime() + 2.0;
+        if (!interrupted) {
+            int nthreads = target_thread_count(pid);
+            if (nthreads != 1) {
+                ERR("unsupported multithreaded target (%d threads); use a cooperative safe point", nthreads);
+                if (ptrace(PTRACE_INTERRUPT, pid, 0, 0) < 0) return -1;
+                interrupted = true; recovery_deadline = monotime() + 2.0;
+            } else if (monotime() >= deadline || gcancel) {
+                ERR("%s waiting for target", gcancel ? "cancelled" : "timeout");
+                if (ptrace(PTRACE_INTERRUPT, pid, 0, 0) < 0) return -1;
+                interrupted = true; recovery_deadline = monotime() + 2.0;
+            }
         }
         if (interrupted && monotime() >= recovery_deadline) {
             ERR("cannot stop target for recovery; cleanup incomplete"); return -1;
@@ -1712,17 +1893,19 @@ int get_callstack_func(int pid, std::vector<uint64_t> &cs) {
 }
 
 int check_callstack_func_running(int pid, uint64_t modify_ip, int range, bool &running) {
-    std::vector<uint64_t> cs;
     running = false;
-    int ret = get_callstack_func(pid, cs);
-    if (ret != 0) {
+    // Only RIP is trustworthy: frame-pointer walks miss or invent frames when
+    // the target is built with -fomit-frame-pointer. The danger window is the
+    // 8-byte patch itself; a function merely present deeper on the stack is safe.
+    struct user_regs_struct regs;
+    int ret = ptrace(PTRACE_GETREGS, pid, 0, &regs);
+    if (ret < 0) {
+        ERR("ptrace %d PTRACE_GETREGS fail", pid);
         return -1;
     }
-    for (int i = 0; i < (int) cs.size(); ++i) {
-        if (cs[i] >= modify_ip && cs[i] <= modify_ip + range) {
-            running = true;
-            break;
-        }
+    uint64_t ip = (uint64_t) regs.rip;
+    if (range > 0 && ip >= modify_ip && ip < modify_ip + (uint64_t) range) {
+        running = true;
     }
     return 0;
 }
@@ -1807,7 +1990,20 @@ int inject_so(int pid, const std::string &sopath, uint64_t &handle) {
     handle = retval;
 
     if (handle == 0) {
-        ERR("dlopen %s fail", sopath.c_str());
+        void *dlerror_funcaddr = 0;
+        if (find_dl_func(pid, "__libc_dlerror", "dlerror", dlerror_funcaddr) == 0) {
+            uint64_t errptr = 0;
+            std::string errmsg;
+            if (funccall_so(pid, errptr, dlerror_funcaddr) == 0 &&
+                errptr != 0 && errptr != (uint64_t) -1 &&
+                remote_read_cstring(pid, errptr, errmsg) == 0 && !errmsg.empty()) {
+                ERR("dlopen %s fail: %s", sopath.c_str(), errmsg.c_str());
+            } else {
+                ERR("dlopen %s fail: dlerror returned empty", sopath.c_str());
+            }
+        } else {
+            ERR("dlopen %s fail: dlerror unavailable", sopath.c_str());
+        }
         return -1;
     }
 
@@ -1819,6 +2015,12 @@ int usage() {
            "hookso: type pid params\n"
            "\n"
            "eg:\n"
+           "\n"
+           "show help (pid is not required): \n"
+           "# ./hookso help \n"
+           "\n"
+           "print /proc/<pid>/maps: \n"
+           "# ./hookso maps pid \n"
            "\n"
            "do syscall: \n"
            "# ./hookso syscall pid syscall-number i=int-param1 s=\"string-param2\" \n"
@@ -3021,13 +3223,49 @@ int fini_hookso_env(int pid) {
     return result;
 }
 
+static bool is_help_cmd(const char *s) {
+    return s && (strcmp(s, "help") == 0 || strcmp(s, "-h") == 0 || strcmp(s, "--help") == 0);
+}
+
+int program_maps(int pid) {
+    char maps_path[PATH_MAX];
+    sprintf(maps_path, "/proc/%d/maps", pid);
+    FILE *fd = fopen(maps_path, "r");
+    if (!fd) {
+        ERR("cannot open the memory maps, %s", strerror(errno));
+        return -1;
+    }
+    char buf[PROCMAPS_LINE_MAX_LENGTH];
+    while (fgets(buf, sizeof(buf), fd) != NULL) {
+        fputs(buf, stdout);
+    }
+    fclose(fd);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+
+    if (argc < 2 || is_help_cmd(argv[1])) {
+        return usage();
+    }
+
+    std::string type = argv[1];
+    if (type == "maps") {
+        if (argc < 3) {
+            return usage();
+        }
+        int maps_pid = atoi(argv[2]);
+        if (maps_pid <= 0) {
+            ERR("invalid pid");
+            return -1;
+        }
+        return program_maps(maps_pid);
+    }
 
     if (argc < 3) {
         return usage();
     }
 
-    std::string type = argv[1];
     std::string pidstr = argv[2];
 
     int pid = atoi(pidstr.c_str());

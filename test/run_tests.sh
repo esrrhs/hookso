@@ -32,7 +32,17 @@ cleanup() {
         wait "$TARGET_PID" 2>/dev/null || true
         TARGET_PID=""
     fi
-    rm -f "$OUT" "$ERR"
+    if [ -n "${SIDE_PID:-}" ]; then
+        kill "$SIDE_PID" 2>/dev/null || true
+        wait "$SIDE_PID" 2>/dev/null || true
+        SIDE_PID=""
+    fi
+    if [ -n "${HOOKSO_PID:-}" ]; then
+        kill "$HOOKSO_PID" 2>/dev/null || true
+        wait "$HOOKSO_PID" 2>/dev/null || true
+        HOOKSO_PID=""
+    fi
+    rm -f "$OUT" "$ERR" "${ERR:-}.out" "${TMPDIR:-/tmp}/hookso_side_out.$$"
 }
 trap cleanup EXIT
 
@@ -163,6 +173,34 @@ if "$HOOKSO" onlyone >/dev/null 2>&1; then
 else
     pass "usage one arg"
 fi
+if "$HOOKSO" help 2>"$ERR" | grep -q "hookso:"; then
+    pass "help without pid"
+else
+    cat "$ERR" >&2
+    fail "help without pid"
+fi
+if "$HOOKSO" --help 2>"$ERR" | grep -q "./hookso maps"; then
+    pass "help lists maps"
+else
+    cat "$ERR" >&2
+    fail "help lists maps"
+fi
+# Must not attach even if a pid-looking argument is present.
+if "$HOOKSO" help 1 >/dev/null 2>"$ERR"; then
+    fail "help with dummy pid (expected usage exit)"
+else
+    if grep -Eqi "PTRACE|SEIZE|attach" "$ERR"; then
+        cat "$ERR" >&2
+        fail "help with dummy pid must not attach"
+    else
+        pass "help with dummy pid must not attach"
+    fi
+fi
+if "$HOOKSO" maps >/dev/null 2>"$ERR"; then
+    fail "maps without pid"
+else
+    pass "maps without pid"
+fi
 
 echo "== start target =="
 rm -f "$OUT"
@@ -192,6 +230,22 @@ else
     pass "target alive after invalid command"
 fi
 
+echo "== maps (no ptrace attach) =="
+MAPS_OUT=$(run_timeout "$HOOKSO" maps "$TARGET_PID" 2>"$ERR") || true
+if echo "$MAPS_OUT" | grep -q "libtest.so"; then
+    pass "maps lists libtest.so"
+else
+    echo "$MAPS_OUT" >&2
+    cat "$ERR" >&2
+    fail "maps lists libtest.so"
+fi
+TRACER=$(awk '/^TracerPid:/ {print $2}' "/proc/$TARGET_PID/status" 2>/dev/null || echo "")
+if [ "$TRACER" = "0" ]; then
+    pass "maps did not leave a tracer"
+else
+    fail "maps did not leave a tracer (TracerPid=$TRACER)"
+fi
+
 echo "== find (file path + soname) =="
 FIND_FILE=$(run_hookso find "$TARGET_PID" "$LIBTEST" libtest) || true
 assert_has "find by file path" "$FIND_FILE"
@@ -201,16 +255,18 @@ assert_has "find address" "$LIBTEST_ADDR"
 FIND_ARGS=$(run_hookso find "$TARGET_PID" "$LIBTEST" libtest_args) || true
 assert_has "find libtest_args" "$FIND_ARGS"
 
-# soname-only lookup reads ELF from memory; some loaders do not map section headers.
+# soname-only lookup must succeed via PT_DYNAMIC, even when the cwd cannot open the file.
 if FIND_MEM=$(run_timeout "$HOOKSO" find "$TARGET_PID" libtest.so libtest 2>"$ERR"); then
     pass "find by soname (mem path)"
-else
-    if grep -q "Input/output error" "$ERR"; then
-        pass "find by soname (mem path not mapped, file path used)"
+    FIND_MEM_ADDR=$(echo "$FIND_MEM" | awk '{print $2}')
+    if [ -n "$LIBTEST_ADDR" ] && [ "$FIND_MEM_ADDR" = "$LIBTEST_ADDR" ]; then
+        pass "find by soname addr matches file path"
     else
-        cat "$ERR" >&2
-        fail "find by soname (mem path)"
+        fail "find by soname addr matches file path (got '$FIND_MEM_ADDR' want '$LIBTEST_ADDR')"
     fi
+else
+    cat "$ERR" >&2
+    fail "find by soname (mem path)"
 fi
 
 echo "== syscall write =="
@@ -282,6 +338,26 @@ if grep -q "libtestnew.so" "/proc/$TARGET_PID/maps"; then
     fail "dlclose unmapped libtestnew.so"
 else
     pass "dlclose unmapped libtestnew.so"
+fi
+
+echo "== dlopen bad so reports dlerror =="
+BADSO="${TMPDIR:-/tmp}/hookso_bad.$$.so"
+echo "this is not a shared library" > "$BADSO"
+if "$HOOKSO" dlopen "$TARGET_PID" "$BADSO" >/dev/null 2>"$ERR"; then
+    fail "dlopen bad so rejected"
+else
+    if grep -q "dlopen .* fail:" "$ERR" && ! grep -q "dlerror returned empty" "$ERR" &&        grep -Eqi "ELF|shared object|file format|cannot open|too short" "$ERR"; then
+        pass "dlopen bad so prints dlerror text"
+    else
+        cat "$ERR" >&2
+        fail "dlopen bad so prints dlerror text"
+    fi
+fi
+rm -f "$BADSO"
+if ! target_alive; then
+    fail "target alive after bad dlopen"
+else
+    pass "target alive after bad dlopen"
 fi
 
 echo "== dlcall =="
@@ -407,6 +483,240 @@ if target_alive; then
 else
     fail "target still alive"
 fi
+
+HIDDEN_BIN="$TEST_DIR/hidden_shdr_target"
+THREAD_BIN="$TEST_DIR/thread_wait_target"
+OMITFP_BIN="$TEST_DIR/omitfp_target"
+SIDE_OUT="${TMPDIR:-/tmp}/hookso_side_out.$$"
+SIDE_PID=""
+
+kill_side() {
+    if [ -n "${SIDE_PID:-}" ]; then
+        kill "$SIDE_PID" 2>/dev/null || true
+        wait "$SIDE_PID" 2>/dev/null || true
+        SIDE_PID=""
+    fi
+}
+
+echo "== soname find with unmapped section headers =="
+if [ ! -x "$HIDDEN_BIN" ]; then
+    fail "hidden_shdr_target missing (run test/build.sh)"
+else
+    rm -f "$SIDE_OUT"
+    if command -v stdbuf >/dev/null 2>&1; then
+        stdbuf -oL "$HIDDEN_BIN" "$LIBTEST" >"$SIDE_OUT" 2>&1 &
+    else
+        "$HIDDEN_BIN" "$LIBTEST" >"$SIDE_OUT" 2>&1 &
+    fi
+    SIDE_PID=$!
+    hidden_ready=0
+    i=0
+    while [ $i -lt 50 ]; do
+        if grep -q "READY" "$SIDE_OUT" 2>/dev/null; then
+            hidden_ready=1
+            break
+        fi
+        if ! kill -0 "$SIDE_PID" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if [ "$hidden_ready" -ne 1 ] || ! grep -q "SHDR_POISONED" "$SIDE_OUT"; then
+        echo "hidden_shdr_target failed to start:" >&2
+        cat "$SIDE_OUT" >&2
+        fail "hidden_shdr_target started"
+    else
+        pass "hidden_shdr_target started"
+        # Force the memory path: cwd must not contain an openable libtest.so.
+        if FIND_HIDDEN=$( ( cd /tmp && run_timeout "$HOOKSO" find "$SIDE_PID" libtest.so libtest ) 2>"$ERR" ); then
+            assert_has "find libtest.so after e_shoff poison" "$FIND_HIDDEN"
+        else
+            cat "$ERR" >&2
+            fail "find libtest.so after e_shoff poison"
+        fi
+        if ! kill -0 "$SIDE_PID" 2>/dev/null; then
+            fail "hidden_shdr_target alive after find"
+        else
+            pass "hidden_shdr_target alive after find"
+        fi
+    fi
+    kill_side
+fi
+
+echo "== arg wait aborts if a thread is created mid-wait =="
+if [ ! -x "$THREAD_BIN" ]; then
+    fail "thread_wait_target missing (run test/build.sh)"
+else
+    rm -f "$SIDE_OUT"
+    if command -v stdbuf >/dev/null 2>&1; then
+        stdbuf -oL "$THREAD_BIN" >"$SIDE_OUT" 2>&1 &
+    else
+        "$THREAD_BIN" >"$SIDE_OUT" 2>&1 &
+    fi
+    SIDE_PID=$!
+    thread_ready=0
+    i=0
+    while [ $i -lt 50 ]; do
+        if grep -q "READY" "$SIDE_OUT" 2>/dev/null; then
+            thread_ready=1
+            break
+        fi
+        if ! kill -0 "$SIDE_PID" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if [ "$thread_ready" -ne 1 ]; then
+        echo "thread_wait_target failed to start:" >&2
+        cat "$SIDE_OUT" >&2
+        fail "thread_wait_target started"
+    else
+        pass "thread_wait_target started"
+        HOOKSO_TIMEOUT_MS=15000 run_timeout "$HOOKSO" arg "$SIDE_PID" "$THREAD_BIN" hookme 1 >"$ERR.out" 2>"$ERR" &
+        HOOKSO_PID=$!
+        attached=0
+        i=0
+        while [ $i -lt 50 ]; do
+            TRACER=$(awk '/^TracerPid:/ {print $2}' "/proc/$SIDE_PID/status" 2>/dev/null || echo "")
+            if [ -n "$TRACER" ] && [ "$TRACER" != "0" ]; then
+                attached=1
+                break
+            fi
+            if ! kill -0 "$HOOKSO_PID" 2>/dev/null; then
+                break
+            fi
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if [ "$attached" -ne 1 ]; then
+            echo "hookso did not attach before thread create:" >&2
+            cat "$ERR" >&2
+            wait "$HOOKSO_PID" 2>/dev/null || true
+            fail "hookso attached before pthread_create"
+        else
+            # Wait until the target is running again (hardware breakpoint armed).
+            i=0
+            while [ $i -lt 50 ]; do
+                ST=$(awk '/^State:/ {print $2}' "/proc/$SIDE_PID/status" 2>/dev/null || echo "")
+                case "$ST" in
+                    R|R+|S|S+) break ;;
+                esac
+                sleep 0.05
+                i=$((i + 1))
+            done
+            kill -USR1 "$SIDE_PID"
+            i=0
+            while [ $i -lt 50 ]; do
+                if grep -q "THREAD_CREATED" "$SIDE_OUT" 2>/dev/null; then
+                    break
+                fi
+                sleep 0.1
+                i=$((i + 1))
+            done
+            hookso_rc=0
+            wait "$HOOKSO_PID" || hookso_rc=$?
+            if [ "$hookso_rc" -eq 0 ]; then
+                echo "hookso unexpectedly succeeded:" >&2
+                cat "$ERR.out" >&2
+                cat "$ERR" >&2
+                fail "arg wait rejected mid-wait pthread_create"
+            else
+                if grep -q "multithreaded target" "$ERR"; then
+                    pass "arg wait rejected mid-wait pthread_create"
+                else
+                    cat "$ERR" >&2
+                    fail "arg wait rejected mid-wait pthread_create"
+                fi
+            fi
+        fi
+        if ! kill -0 "$SIDE_PID" 2>/dev/null; then
+            fail "thread_wait_target alive after reject"
+        else
+            pass "thread_wait_target alive after reject"
+            TRACER=$(awk '/^TracerPid:/ {print $2}' "/proc/$SIDE_PID/status" 2>/dev/null || echo "")
+            if [ "$TRACER" = "0" ]; then
+                pass "thread_wait_target detached after reject"
+            else
+                fail "thread_wait_target detached after reject (TracerPid=$TRACER)"
+            fi
+            # Target should still accept a later attach now that we are not mid-hook.
+            # It is multithreaded, so hookso must still refuse, without crashing it.
+            if "$HOOKSO" syscall "$SIDE_PID" 1 i=1 s="x" i=1 >/dev/null 2>"$ERR"; then
+                fail "syscall refused on leftover multithread target"
+            else
+                if grep -q "multithreaded target" "$ERR"; then
+                    pass "syscall refused on leftover multithread target"
+                else
+                    cat "$ERR" >&2
+                    fail "syscall refused on leftover multithread target"
+                fi
+            fi
+            if ! kill -0 "$SIDE_PID" 2>/dev/null; then
+                fail "thread_wait_target alive after later refuse"
+            else
+                pass "thread_wait_target alive after later refuse"
+            fi
+        fi
+    fi
+    kill_side
+fi
+
+echo "== replace detects RIP in 8-byte window without frame pointers =="
+if [ ! -x "$OMITFP_BIN" ]; then
+    fail "omitfp_target missing (run test/build.sh)"
+else
+    rm -f "$SIDE_OUT"
+    if command -v stdbuf >/dev/null 2>&1; then
+        stdbuf -oL "$OMITFP_BIN" >"$SIDE_OUT" 2>&1 &
+    else
+        "$OMITFP_BIN" >"$SIDE_OUT" 2>&1 &
+    fi
+    SIDE_PID=$!
+    omit_ready=0
+    i=0
+    while [ $i -lt 50 ]; do
+        if grep -q "READY" "$SIDE_OUT" 2>/dev/null; then
+            omit_ready=1
+            break
+        fi
+        if ! kill -0 "$SIDE_PID" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    HOLD_ADDR=$(grep "HOLD_ADDR=" "$SIDE_OUT" 2>/dev/null | head -1 | cut -d= -f2)
+    if [ "$omit_ready" -ne 1 ] || [ -z "$HOLD_ADDR" ]; then
+        echo "omitfp_target failed to start:" >&2
+        cat "$SIDE_OUT" >&2
+        fail "omitfp_target started"
+    else
+        pass "omitfp_target started"
+        # Replace with another function in the same omit-fp .so so the RIP check
+        # is reached via a near jump, independent of PIE far-jump range.
+        if "$HOOKSO" replacep "$SIDE_PID" "$HOLD_ADDR" "$TEST_DIR/libomitfp.so" hold_replacement >/dev/null 2>"$ERR"; then
+            cat "$ERR" >&2
+            fail "replacep hold_at_entry refused while RIP in window"
+        else
+            if grep -q "is running, try again" "$ERR"; then
+                pass "replacep hold_at_entry refused while RIP in window"
+            else
+                cat "$ERR" >&2
+                fail "replacep hold_at_entry refused while RIP in window"
+            fi
+        fi
+        if ! kill -0 "$SIDE_PID" 2>/dev/null; then
+            fail "omitfp_target alive after running-func reject"
+        else
+            pass "omitfp_target alive after running-func reject"
+        fi
+    fi
+    kill_side
+fi
+
+rm -f "$SIDE_OUT"
 
 echo
 echo "PASS=$PASS FAIL=$FAIL"

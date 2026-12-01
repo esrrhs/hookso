@@ -1,5 +1,3 @@
 #! /bin/sh
 
-g++ -g3 -o hookso main.cpp -std=c++11
-
-
+g++ -g3 -Wall -Wextra -o hookso main.cpp -std=c++11

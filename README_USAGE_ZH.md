@@ -18,6 +18,12 @@ cd test && ./build.sh
 参数里 `i=整数` 是整型，`s=字符串` 会在目标进程里分配一块内存再传入。`@1`～`@6` 只用在 `trigger` / `triggerp`，表示“刚拦到的那次调用的第 N 个参数”。
 
 ```text
+# 查看帮助（不需要先给 pid）
+./hookso help
+
+# 打印 /proc/<pid>/maps（不 attach）
+./hookso maps pid
+
 # 远程 syscall（下面等价于 write(1, "haha", 4)）
 ./hookso syscall pid syscall-number i=int-param1 s="string-param2"
 
@@ -55,9 +61,10 @@ cd test && ./build.sh
 ./hookso triggerp pid func-addr syscall syscall-number @1 i=int-param2 s="string-param3"
 ```
 
-`so` 参数既可以是 maps 里的文件名（`libtest.so`），也可以是**磁盘路径**。节头没映射进内存时必须用路径，例如：
+`so` 参数既可以是 maps 里的文件名（`libtest.so`），也可以是**磁盘路径**。按 soname 查找会从目标内存读 `PT_DYNAMIC`，节头没映射也能用。`maps` 会打印 `/proc/<pid>/maps` 且不 attach，方便挑选文件名或路径：
 
 ```bash
+./hookso maps 11234
 ./hookso find 11234 /usr/local/lib64/libstdc++.so.6.0.28 __dynamic_cast
 ```
 
@@ -288,6 +295,7 @@ gdb -p 11234 -ex "p (long)mysleep" --batch | grep '$1 = ' | awk '{print $3}'
 ./build.sh
 cd test && ./build.sh && cd ..
 bash test/run_tests.sh
+python3 test/run_fork_tests.py --hookso ./hookso --repeat 5
 ```
 
 需要能 ptrace 目标进程。若 `kernel.yama.ptrace_scope` 为 1，同用户下非父子关系可能失败，可临时：
@@ -295,3 +303,5 @@ bash test/run_tests.sh
 ```bash
 sudo sysctl -w kernel.yama.ptrace_scope=0
 ```
+
+`HOOKSO_TIMEOUT_MS` 用来设置每次等待的截止时间，单位毫秒（默认 10000，范围 1..3600000）。SIGINT/SIGTERM/SIGHUP/SIGQUIT 会取消正在进行的操作，并恢复断点和上下文。`help` / `-h` / `--help` 打印用法，不需要先给 pid。`maps` 不会做 ptrace attach。

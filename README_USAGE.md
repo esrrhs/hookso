@@ -18,6 +18,8 @@ This produces `hookso`, `test/test`, `test/libtest.so`, and `test/libtestnew.so`
 `i=integer` is an integer. `s=string` is copied into the target and passed as a pointer. `@1`–`@6` are only for `trigger` / `triggerp` and mean “Nth argument of the call just caught”.
 
 ```text
+./hookso help
+./hookso maps pid
 ./hookso syscall pid syscall-number i=int-param1 s="string-param2"
 ./hookso call pid target-so target-func i=int-param1 s="string-param2"
 ./hookso dlopen pid target-so-path
@@ -38,9 +40,10 @@ This produces `hookso`, `test/test`, `test/libtest.so`, and `test/libtestnew.so`
 ./hookso triggerp pid func-addr syscall syscall-number @1 i=int-param2 s="string-param3"
 ```
 
-The `so` argument may be a maps basename (`libtest.so`) or a **file path**. If section headers are not mapped, use the path:
+The `so` argument may be a maps basename (`libtest.so`) or a **file path**. Soname lookup reads `PT_DYNAMIC` from the target and works even when section headers are not mapped. `maps` prints `/proc/<pid>/maps` without attaching, which helps choose a basename or path:
 
 ```bash
+./hookso maps 11234
 ./hookso find 11234 /usr/local/lib64/libstdc++.so.6.0.28 __dynamic_cast
 ```
 
@@ -231,6 +234,7 @@ The loop then prints `mysleepnew`.
 ./build.sh
 cd test && ./build.sh && cd ..
 bash test/run_tests.sh
+python3 test/run_fork_tests.py --hookso ./hookso --repeat 5
 ```
 
 The tracer must be allowed to ptrace the target. If `kernel.yama.ptrace_scope` is 1, non-child traces can fail:
@@ -238,3 +242,5 @@ The tracer must be allowed to ptrace the target. If `kernel.yama.ptrace_scope` i
 ```bash
 sudo sysctl -w kernel.yama.ptrace_scope=0
 ```
+
+`HOOKSO_TIMEOUT_MS` sets the per-wait deadline in milliseconds (default 10000, range 1..3600000). SIGINT/SIGTERM/SIGHUP/SIGQUIT cancel an in-flight operation and recover breakpoint/context state. `help` / `-h` / `--help` print usage and do not require a pid. `maps` does not attach with ptrace.
